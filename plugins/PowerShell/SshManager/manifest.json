@@ -1,0 +1,7 @@
+{
+  "name": "ssh-manager",
+  "id": "ssh-manager",
+  "version": "1.0.0",
+  "description": "SSH profile manager with TUI panels and command palette integration.",
+  "entry": "SshManager.psm1"
+}
