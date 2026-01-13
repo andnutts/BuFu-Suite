@@ -1,0 +1,23 @@
+name: ESP Suite Compatibility Check
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  compatibility:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run compatibility checker
+        shell: pwsh
+        run: |
+          ./core/Utils/PluginCompatibilityChecker.ps1

@@ -1,0 +1,671 @@
+<#
+.SYNOPSIS
+    Full-featured rclone mount launcher with multiple UI modes, validation,
+    preview, persistent mounts, and plugin support.
+
+.DESCRIPTION
+    - No parameters: shows interactive launcher menu
+    - Modes: fzf fuzzy, TUI dashboard, simple prompts, command palette
+    - Validates mount name, previews final command
+    - Can install persistent mount via Task Scheduler
+    - Optional system tray icon for mounted drives
+    - Plugin-ready: loads plugins\*.ps1
+#>
+
+param(
+    [string]$Remote,
+    [string]$Drive,
+    [string]$MountName
+)
+
+$Global:Config = $null
+$Global:LoadedPlugins = @()
+
+# ==============================================================================
+# Global config
+# ==============================================================================
+$script:RclonePath = "rclone"   # Change to full path if needed
+$script:DefaultVfsArgs = @(
+    "--network-mode",
+    "--vfs-cache-mode", "full",
+    "--vfs-cache-max-age", "24h",
+    "--vfs-cache-max-size", "10G",
+    "--dir-cache-time", "1000h",
+    "--vfs-read-chunk-size", "128M",
+    "--no-console",
+    "--notify-disk-full"
+)
+
+
+Function Load-Config {
+    if ($Global:Config) { return $Global:Config }
+
+    $json = Join-Path $PSScriptRoot "config.json"
+    if (Test-Path $json) {
+        $Global:Config = Get-Content $json -Raw | ConvertFrom-Json
+        return $Global:Config
+    }
+
+    $Global:Config = [pscustomobject]@{
+        defaults = [pscustomobject]@{
+            driveLetter = "X:"
+            mountNamePattern = "{remote}Drive"
+            uiMode = "simple"
+            profileOnLaunch = $null
+        }
+        profiles = @{}
+        plugins  = @{}
+    }
+    return $Global:Config
+}
+
+
+# ==============================================================================
+# Utility: Plugin loader
+# ==============================================================================
+Function Load-Plugins {
+    $pluginDir = Join-Path $PSScriptRoot "plugins"
+    if (-not (Test-Path $pluginDir)) { return }
+
+    Get-ChildItem $pluginDir -Filter *.ps1 -File | ForEach-Object {
+        try {
+            . $_.FullName
+        } catch {
+            Write-Warning "Failed to load plugin '$($_.Name)': $_"
+        }
+    }
+}
+
+# ==============================================================================
+# Utility: Capability checks
+# ==============================================================================
+Function Test-FzfAvailable {
+    return [bool](Get-Command fzf -ErrorAction SilentlyContinue)
+}
+
+Function Test-TuiAvailable {
+    $dll = Join-Path $PSScriptRoot "Terminal.Gui.dll"
+    return (Test-Path $dll)
+}
+
+# ==============================================================================
+# Utility: Fuzzy menu (fzf or simple fallback)
+# ==============================================================================
+Function Invoke-FuzzyMenu {
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Items,
+        [string]$Prompt = "Select an option"
+    )
+
+    if (-not $Items -or $Items.Count -eq 0) {
+        throw "No items supplied to fuzzy menu."
+    }
+
+    if (Test-FzfAvailable) {
+        return ($Items | fzf --prompt "$Prompt> ")
+    }
+
+    Write-Host "$Prompt (simple filter mode)" -ForegroundColor Cyan
+    $filter = ""
+    while ($true) {
+        $filtered = $Items | Where-Object { $_ -like "*$filter*" }
+
+        Clear-Host
+        Write-Host "$Prompt" -ForegroundColor Cyan
+        Write-Host "Filter: $filter`n"
+
+        $i = 0
+        foreach ($item in $filtered) {
+            Write-Host "[$i] $item"
+            $i++
+        }
+
+        Write-Host "`nType to refine filter, Enter to select first, or number to select index."
+        $input = Read-Host "Selection/filter"
+
+        if ($input -match '^\d+$') {
+            $idx = [int]$input
+            if ($idx -ge 0 -and $idx -lt $filtered.Count) {
+                return $filtered[$idx]
+            } else {
+                Write-Warning "Invalid index."
+                Start-Sleep -Milliseconds 800
+            }
+        } elseif ([string]::IsNullOrWhiteSpace($input)) {
+            return $filtered[0]
+        } else {
+            $filter = $input
+        }
+    }
+}
+
+# ==============================================================================
+# Validation: Mount name sanity checks
+# ==============================================================================
+Function Test-MountName {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $invalidPattern = '[<>:"/\\|?*]'
+    $reserved = @(
+        "CON","PRN","AUX","NUL",
+        "COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9",
+        "LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($Name -match $invalidPattern)       { return $false }
+    if ($reserved -contains $Name.ToUpper()) { return $false }
+    if ($Name.Length -gt 32)                { return $false }
+
+    return $true
+}
+
+# ==============================================================================
+# Helpers: Drive letter suggestion and remote list
+# ==============================================================================
+Function Get-SuggestedDriveLetter {
+    $used = (Get-PSDrive -PSProvider FileSystem).Name
+    $candidates = 'D'..'Z' | Where-Object { $_ -notin $used }
+    return if ($candidates) { "$($candidates[0]):" } else { "X:" }
+}
+
+Function Get-RcloneRemotes {
+    $remotes = & $script:RclonePath listremotes 2>$null
+    if (-not $remotes) {
+        throw "No rclone remotes found. Run 'rclone config' first."
+    }
+    return $remotes
+}
+
+# ==============================================================================
+# Preview: Show final command before execution
+# ==============================================================================
+Function Show-MountPreview {
+    param(
+        [Parameter(Mandatory)][string]$Remote,
+        [Parameter(Mandatory)][string]$Drive,
+        [Parameter(Mandatory)][string]$MountName,
+        [string[]]$ExtraArgs
+    )
+
+    $args = @(
+        "mount",
+        "$Remote",
+        "$Drive",
+        "--volname", "\\$MountName\Storage"
+    )
+
+    if ($ExtraArgs) {
+        $args += $ExtraArgs
+    }
+
+    $cmd = "$script:RclonePath " + ($args -join " ")
+
+    Write-Host ""
+    Write-Host "=== FINAL COMMAND PREVIEW ===" -ForegroundColor Yellow
+    Write-Host "Remote:      $Remote"
+    Write-Host "Drive:       $Drive"
+    Write-Host "Mount Name:  $MountName"
+    Write-Host ""
+    Write-Host $cmd -ForegroundColor Cyan
+    Write-Host ""
+
+    $confirm = Read-Host "Proceed (y/N)"
+    return ($confirm -match '^[Yy]')
+}
+
+# ==============================================================================
+# Core: Mount invocation
+# ==============================================================================
+Function Invoke-Mount {
+    param(
+        [Parameter(Mandatory)][string]$Remote,
+        [Parameter(Mandatory)][string]$Drive,
+        [Parameter(Mandatory)][string]$MountName,
+        [switch]$SkipPreview
+    )
+
+    if ($Remote.EndsWith(":")) {
+        $Remote = $Remote.TrimEnd(":")
+    }
+
+    $driveLetterOnly = $Drive.TrimEnd(":")
+    if (Get-PSDrive -Name $driveLetterOnly -ErrorAction SilentlyContinue) {
+        Write-Warning "Drive $Drive is already in use. Skipping mount."
+        return
+    }
+
+    if (-not (Test-MountName $MountName)) {
+        Write-Error "Mount name '$MountName' is not filesystem-safe."
+        return
+    }
+
+    $mountArgs = @(
+        "mount",
+        "$Remote`:",
+        "$Drive",
+        "--volname", "\\$MountName\Storage"
+    ) + $script:DefaultVfsArgs
+
+    if (-not $SkipPreview) {
+        $ok = Show-MountPreview -Remote "$($Remote):" -Drive $Drive -MountName $MountName -ExtraArgs $script:DefaultVfsArgs
+        if (-not $ok) {
+            Write-Host "Mount canceled." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    Write-Host "Mounting $Remote`: to $Drive..." -ForegroundColor Cyan
+
+    Start-Process -FilePath $script:RclonePath -ArgumentList $mountArgs -WindowStyle Hidden
+}
+
+# ==============================================================================
+# Persistent mount + system tray icon
+# ==============================================================================
+Function Install-ToTaskScheduler {
+    param(
+        [Parameter(Mandatory)][string]$Remote,
+        [Parameter(Mandatory)][string]$Drive,
+        [Parameter(Mandatory)][string]$MountName
+    )
+
+    $taskName = "Rclone-$Remote-$($Drive.TrimEnd(':'))"
+
+    $scriptPath = $PSCommandPath
+    $args = "-ExecutionPolicy Bypass -File `"$scriptPath`" -Remote `"$Remote`" -Drive `"$Drive`" -MountName `"$MountName`""
+
+    $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $args
+    $Trigger = New-ScheduledTaskTrigger -AtLogOn
+    $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+
+    Register-ScheduledTask -TaskName $taskName -Action $Action -Trigger $Trigger -Settings $Settings -Force
+
+    Write-Host "Task '$taskName' created. Rclone mount will run at logon." -ForegroundColor Green
+}
+
+Function Install-TrayIcon {
+    param(
+        [Parameter(Mandatory)][string]$Remote,
+        [Parameter(Mandatory)][string]$Drive
+    )
+
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+    $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+    $notifyIcon.Visible = $true
+    $notifyIcon.Text = "Rclone: $Remote on $Drive"
+
+    $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $exitItem = $contextMenu.Items.Add("Exit tray icon")
+    $exitItem.Add_Click({
+        $notifyIcon.Visible = $false
+        $notifyIcon.Dispose()
+        [System.Windows.Forms.Application]::Exit()
+    })
+
+    $notifyIcon.ContextMenuStrip = $contextMenu
+    $notifyIcon.ShowBalloonTip(3000, "Rclone Mount", "Mounted $Remote on $Drive", [System.Windows.Forms.ToolTipIcon]::Info)
+
+    [System.Windows.Forms.Application]::Run()
+}
+
+Function Install-PersistentMount {
+    param(
+        [Parameter(Mandatory)][string]$Remote,
+        [Parameter(Mandatory)][string]$Drive,
+        [Parameter(Mandatory)][string]$MountName
+    )
+
+    Write-Host ""
+    Write-Host "Set up persistent mount for:" -ForegroundColor Cyan
+    Write-Host "  Remote:    $Remote"
+    Write-Host "  Drive:     $Drive"
+    Write-Host "  MountName: $MountName"
+    Write-Host ""
+
+    Install-ToTaskScheduler -Remote $Remote -Drive $Drive -MountName $MountName
+
+    $tray = Read-Host "Also start a system tray icon on mount (y/N)"
+    if ($tray -match '^[Yy]') {
+        Write-Host "Launching system tray icon..." -ForegroundColor Cyan
+        $scriptPath = $PSCommandPath
+        $trayArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`" -Remote `"$Remote`" -Drive `"$Drive`" -MountName `"$MountName`" -TrayOnly"
+        Start-Process powershell.exe -ArgumentList $trayArgs -WindowStyle Hidden
+    }
+}
+
+if ($PSBoundParameters.ContainsKey("Remote") -and $PSBoundParameters.ContainsKey("Drive") -and $PSBoundParameters.ContainsKey("MountName") -and $PSBoundParameters.ContainsKey("TrayOnly")) {
+    Install-TrayIcon -Remote $Remote -Drive $Drive
+    return
+}
+
+# ==============================================================================
+# UI Mode: Simple prompts
+# ==============================================================================
+Function Start-SimplePrompts {
+    try {
+        $remotes = Get-RcloneRemotes
+    } catch {
+        Write-Error $_
+        return
+    }
+
+    Write-Host "Available remotes:" -ForegroundColor Cyan
+    $i = 0
+    foreach ($r in $remotes) {
+        Write-Host "[$i] $r"
+        $i++
+    }
+
+    $idx = Read-Host "Select remote index"
+    if ($idx -notmatch '^\d+$' -or [int]$idx -ge $remotes.Count) {
+        Write-Error "Invalid selection."
+        return
+    }
+
+    $remote = $remotes[[int]$idx].TrimEnd(":")
+
+    $defaultDrive = Get-SuggestedDriveLetter
+    $driveInput = Read-Host "Drive letter (default: $defaultDrive)"
+    $drive = if ([string]::IsNullOrWhiteSpace($driveInput)) { $defaultDrive } else { $driveInput.ToUpper() }
+
+    if (-not $drive.EndsWith(":")) { $drive += ":" }
+
+    $defaultMount = "${remote}Drive"
+    $mount = Read-Host "Mount name (default: $defaultMount)"
+    if (-not $mount) { $mount = $defaultMount }
+
+    Invoke-Mount -Remote $remote -Drive $drive -MountName $mount
+
+    $persist = Read-Host "Make this mount persistent at logon (y/N)"
+    if ($persist -match '^[Yy]') {
+        Install-PersistentMount -Remote $remote -Drive $drive -MountName $mount
+    }
+}
+
+# ==============================================================================
+# UI Mode: fzf-driven flow
+# ==============================================================================
+Function Start-FzfFlow {
+    try {
+        $remotes = Get-RcloneRemotes
+    } catch {
+        Write-Error $_
+        return
+    }
+
+    $remote = $remotes | fzf --prompt "Remote> "
+    if (-not $remote) { return }
+    $remote = $remote.TrimEnd(":")
+
+    $letters = 'D'..'Z' | ForEach-Object { "${$_}:" }
+    $drive = $letters | fzf --prompt "Drive Letter> "
+    if (-not $drive) { $drive = Get-SuggestedDriveLetter }
+
+    $defaultMount = "${remote}Drive"
+    $mount = Read-Host "Mount name (default: $defaultMount)"
+    if (-not $mount) { $mount = $defaultMount }
+
+    Invoke-Mount -Remote $remote -Drive $drive -MountName $mount
+
+    $persist = Read-Host "Make this mount persistent at logon (y/N)"
+    if ($persist -match '^[Yy]') {
+        Install-PersistentMount -Remote $remote -Drive $drive -MountName $mount
+    }
+}
+
+# ==============================================================================
+# UI Mode: Global command palette (fzf)
+# ==============================================================================
+Function Start-CommandPalette {
+    if (-not (Test-FzfAvailable)) {
+        Write-Error "fzf not available in PATH."
+        return
+    }
+
+    if (-not $Global:CommandPalette) { $Global:CommandPalette = @() }
+    $Global:CommandPalette = @("Mount Remote", "Install Persistent Mount")
+
+    foreach ($plugin in $Global:LoadedPlugins) {
+        if ($plugin.AddCommands) {
+            $plugin.AddCommands.Invoke([ref]$Global:CommandPalette)
+        }
+    }
+
+    while ($true) {
+        $choice = $Global:CommandPalette | fzf --prompt "Command> "
+        if (-not $choice) { break }
+
+        $handled = $false
+        foreach ($plugin in $Global:LoadedPlugins) {
+            if ($plugin.InvokeCommand) {
+                $result = $plugin.InvokeCommand.Invoke($choice)
+                if ($result) { $handled = $true; break }
+            }
+        }
+
+        if ($handled) { continue }
+
+        switch ($choice) {
+            "Mount Remote"             { Start-FzfFlow }
+            "Install Persistent Mount" { Start-SimplePrompts }
+            "Exit"                     { break }
+        }
+    }
+}
+
+
+# ==============================================================================
+# UI Mode: TUI dashboard (Terminal.Gui)
+# ==============================================================================
+Function Start-TuiDashboard {
+    if (-not (Test-TuiAvailable)) {
+        Write-Error "Terminal.Gui.dll not found in script directory."
+        return
+    }
+
+    Add-Type -Path (Join-Path $PSScriptRoot "Terminal.Gui.dll")
+
+    [Terminal.Gui.Application]::Init()
+
+    $top = [Terminal.Gui.Application]::Top
+
+    $win = New-Object Terminal.Gui.Window "Rclone Mount Dashboard"
+    $win.X = 0; $win.Y = 1
+    $win.Width = [Terminal.Gui.Dim]::Fill()
+    $win.Height = [Terminal.Gui.Dim]::Fill()
+
+    foreach ($plugin in $Global:LoadedPlugins) {
+        if ($plugin.AddPanels) {
+            try { $plugin.AddPanels.Invoke($win) }
+            catch { Write-Warning "Plugin '$($plugin.Name)' failed AddPanels: $_" }
+        }
+    }
+
+    # Labels and fields
+    $lblRemote = New-Object Terminal.Gui.Label "Remote:"
+    $lblRemote.X = 1; $lblRemote.Y = 1
+    $win.Add($lblRemote)
+
+    $txtRemote = New-Object Terminal.Gui.TextField ""
+    $txtRemote.X = 15; $txtRemote.Y = 1; $txtRemote.Width = 40
+    $win.Add($txtRemote)
+
+    $btnPickRemote = New-Object Terminal.Gui.Button "Pick Remote"
+    $btnPickRemote.X = 60; $btnPickRemote.Y = 1
+    $btnPickRemote.Add_Click({
+        try {
+            $remotes = Get-RcloneRemotes
+        } catch {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Error", $_.ToString())
+            return
+        }
+        $choice = Invoke-FuzzyMenu -Items $remotes -Prompt "Remote"
+        if ($choice) { $txtRemote.Text = $choice.TrimEnd(":") }
+    })
+    $win.Add($btnPickRemote)
+
+    $lblDrive = New-Object Terminal.Gui.Label "Drive:"
+    $lblDrive.X = 1; $lblDrive.Y = 3
+    $win.Add($lblDrive)
+
+    $txtDrive = New-Object Terminal.Gui.TextField (Get-SuggestedDriveLetter)
+    $txtDrive.X = 15; $txtDrive.Y = 3; $txtDrive.Width = 10
+    $win.Add($txtDrive)
+
+    $btnPickDrive = New-Object Terminal.Gui.Button "Pick Drive"
+    $btnPickDrive.X = 60; $btnPickDrive.Y = 3
+    $btnPickDrive.Add_Click({
+        $letters = 'D'..'Z' | ForEach-Object { "${$_}:" }
+        $choice = Invoke-FuzzyMenu -Items $letters -Prompt "Drive Letter"
+        if ($choice) { $txtDrive.Text = $choice }
+    })
+    $win.Add($btnPickDrive)
+
+    $lblMount = New-Object Terminal.Gui.Label "Mount Name:"
+    $lblMount.X = 1; $lblMount.Y = 5
+    $win.Add($lblMount)
+
+    $txtMount = New-Object Terminal.Gui.TextField ""
+    $txtMount.X = 15; $txtMount.Y = 5; $txtMount.Width = 40
+    $win.Add($txtMount)
+
+    $btnSuggestMount = New-Object Terminal.Gui.Button "Suggest"
+    $btnSuggestMount.X = 60; $btnSuggestMount.Y = 5
+    $btnSuggestMount.Add_Click({
+        $r = $txtRemote.Text.ToString()
+        if (-not [string]::IsNullOrWhiteSpace($r)) {
+            $txtMount.Text = "${r}Drive"
+        }
+    })
+    $win.Add($btnSuggestMount)
+
+    # Preview & Mount
+    $btnPreviewMount = New-Object Terminal.Gui.Button "Preview & Mount"
+    $btnPreviewMount.X = 1; $btnPreviewMount.Y = 8
+    $btnPreviewMount.Add_Click({
+        $remote = $txtRemote.Text.ToString()
+        $drive  = $txtDrive.Text.ToString()
+        $mount  = $txtMount.Text.ToString()
+
+        if (-not $remote) {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Error","Remote is required.")
+            return
+        }
+        if (-not $drive) {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Error","Drive is required.")
+            return
+        }
+        if (-not $mount) {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Error","Mount name is required.")
+            return
+        }
+        if (-not (Test-MountName $mount)) {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Invalid Name","Mount name is not filesystem-safe.")
+            return
+        }
+
+        $ok = Show-MountPreview -Remote "$remote`:" -Drive $drive -MountName $mount
+        if ($ok) {
+            Invoke-Mount -Remote $remote -Drive $drive -MountName $mount -SkipPreview
+        }
+    })
+    $win.Add($btnPreviewMount)
+
+    # Persistent mount
+    $btnPersistent = New-Object Terminal.Gui.Button "Install Persistent Mount"
+    $btnPersistent.X = 1; $btnPersistent.Y = 10
+    $btnPersistent.Add_Click({
+        $remote = $txtRemote.Text.ToString()
+        $drive  = $txtDrive.Text.ToString()
+        $mount  = $txtMount.Text.ToString()
+
+        if (-not $remote -or -not $drive -or -not $mount) {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Error","Remote, drive, and mount name are required.")
+            return
+        }
+        if (-not (Test-MountName $mount)) {
+            [Terminal.Gui.MessageBox]::ErrorQuery("Invalid Name","Mount name is not filesystem-safe.")
+            return
+        }
+
+        Install-PersistentMount -Remote $remote -Drive $drive -MountName $mount
+    })
+    $win.Add($btnPersistent)
+
+    $top.Add($win)
+    [Terminal.Gui.Application]::Run()
+}
+
+# ==============================================================================
+# Launcher menu (shown when no parameters)
+# ==============================================================================
+Function Show-LauncherMenu {
+    Clear-Host
+    Write-Host "=== Rclone Mount Toolkit ===" -ForegroundColor Cyan
+    Write-Host ""
+
+    $fzfAvailable = Test-FzfAvailable
+    $tuiAvailable = Test-TuiAvailable
+
+    $options = @(
+        @{ Name = "fzf Fuzzy Flow";         Key = "1"; Available = $fzfAvailable; Action = "Fzf"    },
+        @{ Name = "TUI Dashboard";          Key = "2"; Available = $tuiAvailable; Action = "Tui"    },
+        @{ Name = "Simple Interactive Prompts"; Key = "3"; Available = $true;       Action = "Simple" },
+        @{ Name = "Global Command Palette"; Key = "4"; Available = $fzfAvailable; Action = "Cmd"    },
+        @{ Name = "Exit";                   Key = "0"; Available = $true;       Action = "Exit"   }
+    )
+
+    foreach ($opt in $options) {
+        $mark = if ($opt.Available) { "✔" } else { "✖" }
+        Write-Host "[$($opt.Key)] $mark  $($opt.Name)"
+    }
+
+    Write-Host ""
+    $choice = Read-Host "Choose option"
+
+    $selected = $options | Where-Object { $_.Key -eq $choice }
+    if (-not $selected) {
+        Write-Warning "Invalid choice."
+        return
+    }
+
+    if (-not $selected.Available) {
+        Write-Warning "'$($selected.Name)' is not available in this environment."
+        return
+    }
+
+    switch ($selected.Action) {
+        "Fzf"    { Start-FzfFlow }
+        "Tui"    { Start-TuiDashboard }
+        "Simple" { Start-SimplePrompts }
+        "Cmd"    { Start-CommandPalette }
+        "Exit"   { return }
+    }
+}
+
+# ==============================================================================
+# Entry point
+# ==============================================================================
+Load-Plugins
+
+if ($PSBoundParameters.ContainsKey("Remote") -and
+    $PSBoundParameters.ContainsKey("Drive") -and
+    $PSBoundParameters.ContainsKey("MountName") -and
+    -not $PSBoundParameters.ContainsKey("TrayOnly")) {
+
+    Invoke-Mount -Remote $Remote -Drive $Drive -MountName $MountName -SkipPreview
+    return
+}
+
+# No parameters: show launcher menu
+if ($PSBoundParameters.Count -eq 0) {
+    Show-LauncherMenu
+}

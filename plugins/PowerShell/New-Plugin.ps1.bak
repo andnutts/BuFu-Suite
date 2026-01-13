@@ -1,0 +1,56 @@
+param(
+    [Parameter(Mandatory)]
+    [string]$Name
+)
+
+$pluginPath = Join-Path $PSScriptRoot "$Name.ps1"
+
+if (Test-Path $pluginPath) {
+    Write-Warning "Plugin already exists: $pluginPath"
+    exit
+}
+
+$template = @"
+param()
+
+# Auto-loaded plugin: $Name
+
+if (-not \$Global:Config) { return }
+
+\$cfg = \$Global:Config.plugins.$Name
+
+if (\$cfg -and \$cfg.enabled -eq \$false) {
+    return
+}
+
+\$PluginUI = @{
+    Name = "$Name"
+
+    AddPanels = {
+        param(\$Window)
+        # Add Terminal.Gui controls here
+    }
+
+    AddMenuItems = {
+        param(\$Window)
+        # Add menu items or dialogs
+    }
+
+    AddCommands = {
+        param([ref]\$Commands)
+        # \$Commands.Value += "My Command"
+    }
+
+    InvokeCommand = {
+        param(\$Command)
+        # if (\$Command -eq "My Command") { ...; return \$true }
+        return \$false
+    }
+}
+
+\$Global:LoadedPlugins += \$PluginUI
+"@
+
+$template | Set-Content -Path $pluginPath -Encoding UTF8
+
+Write-Host "Plugin created: $pluginPath" -ForegroundColor Green

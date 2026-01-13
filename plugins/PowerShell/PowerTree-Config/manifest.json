@@ -1,0 +1,6 @@
+{
+  "Name": "PowerTree Config Editor",
+  "EntryPoint": "Edit-PowerTreeConfig",
+  "Description": "Interactive editor for PowerTree configuration",
+  "MenuEntry": true
+}

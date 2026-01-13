@@ -1,0 +1,56 @@
+{
+  "defaults": {
+    "driveLetter": "X:",
+    "mountNamePattern": "{remote}Drive",
+    "uiMode": "tui",
+    "profileOnLaunch": null,
+    "theme": "dark",
+    "centerMenu": true
+  },
+  "themes": {
+    "dark": {
+      "consoleForeground": "Gray",
+      "consoleBackground": "Black",
+      "tui": {
+        "windowTitle": "White",
+        "label": "Gray",
+        "input": "White",
+        "button": "Cyan",
+        "accent": "Yellow"
+      }
+    },
+    "light": {
+      "consoleForeground": "Black",
+      "consoleBackground": "White",
+      "tui": {
+        "windowTitle": "Black",
+        "label": "DarkGray",
+        "input": "Black",
+        "button": "Blue",
+        "accent": "DarkYellow"
+      }
+    }
+  },
+  "profiles": {
+    "HomeCloud": {
+      "remote": "HomeCloud",
+      "drive": "X:",
+      "mountName": "HomeCloudDrive"
+    },
+    "WorkCloud": {
+      "remote": "WorkCloud",
+      "drive": "W:",
+      "mountName": "WorkDrive"
+    }
+  },
+  "plugins": {
+    "ExampleStatusPanel": {
+      "enabled": true,
+      "labelY": 14
+    },
+    "ProfileQuickSelect": {
+      "enabled": true,
+      "showInLauncher": true
+    }
+  }
+}

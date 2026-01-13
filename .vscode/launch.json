@@ -1,0 +1,21 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": ".NET Plugin: Launch TfmUpgrade",
+      "type": "coreclr",
+      "request": "launch",
+      "program": "${workspaceFolder}/plugins/DotNet/TfmUpgrade/bin/Debug/net8.0/TfmUpgrade.dll",
+      "args": [],
+      "cwd": "${workspaceFolder}/plugins/DotNet/TfmUpgrade",
+      "stopAtEntry": false,
+      "console": "internalConsole"
+    },
+    {
+      "name": ".NET Plugin: Attach to Process",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickProcess}"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Restore .NET plugins",
+      "type": "shell",
+      "command": "dotnet restore plugins/DotNet/TfmUpgrade/TfmUpgrade.csproj",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Build .NET plugins (Debug)",
+      "type": "shell",
+      "command": "dotnet build plugins/DotNet/TfmUpgrade/TfmUpgrade.csproj --configuration Debug",
+      "group": "build",
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Build .NET plugins (Release)",
+      "type": "shell",
+      "command": "dotnet build plugins/DotNet/TfmUpgrade/TfmUpgrade.csproj --configuration Release",
+      "group": "build",
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Run bootstrap.ps1",
+      "type": "shell",
+      "command": "powershell -ExecutionPolicy Bypass -File bootstrap.ps1",
+      "group": "build",
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+name: ESP Suite CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # PowerShell is pre-installed on windows-latest; no setup step required
+
+      - name: Run bootstrap
+        shell: pwsh
+        run: |
+          ./bootstrap.ps1
+
+      - name: Run PowerShell tests (Pester if present)
+        shell: pwsh
+        run: |
+          if (Get-ChildItem -Path ./tests -Filter *.Tests.ps1 -ErrorAction SilentlyContinue) {
+            Write-Host "Running Pester tests..."
+            if (-not (Get-Module -ListAvailable -Name Pester)) {
+              Install-Module Pester -Force -Scope CurrentUser
+            }
+            Invoke-Pester -Path ./tests -EnableExit
+          }
+          else {
+            Write-Host "No tests/*.Tests.ps1 found. Skipping Pester tests."
+          }
+
+      - name: Build .NET plugins
+        shell: pwsh
+        run: |
+          $dotnetPlugins = Get-ChildItem ./plugins/DotNet -Directory -ErrorAction SilentlyContinue
+          foreach ($plugin in $dotnetPlugins) {
+            $proj = Get-ChildItem $plugin.FullName -Filter *.csproj -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($proj) {
+              Write-Host "Building .NET plugin: $($plugin.Name)"
+              dotnet build $proj.FullName --configuration Release
+            }
+          }
+
+      - name: Archive artifacts
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $archiveName = "esp-suite-${{ github.ref_name }}.zip"
+          Compress-Archive -Path * -DestinationPath $archiveName
+          Write-Host "Created archive: $archiveName"
+        # Upload as workflow artifact for release job
+      - name: Upload artifact
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-suite-${{ github.ref_name }}
+          path: esp-suite-${{ github.ref_name }}.zip
+
+  release:
+    needs: build-and-test
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: esp-suite-${{ github.ref_name }}
+          path: .
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: esp-suite-${{ github.ref_name }}.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

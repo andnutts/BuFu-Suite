@@ -1,0 +1,9 @@
+{
+  "DefaultNewTFM": "net8.0",
+  "IncludePatterns": [ "*.csproj", "*.fsproj" ],
+  "ExcludeDirectories": [ ".git", "bin", "obj" ],
+  "CreateBackups": true,
+  "BackupExtension": ".bak",
+  "DryRunByDefault": true,
+  "VerboseLogging": true
+}
